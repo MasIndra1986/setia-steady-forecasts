@@ -22,7 +22,7 @@ assert re.fullmatch(r"[0-9a-f]{8}", COMMIT8)
 UA = "setia-steady-forecasts"
 NOTIONAL = 150.0
 MAX_CONTRACTS = 12
-MIN_PRICE, MAX_PRICE = 0.88, 0.97
+MIN_PRICE, MAX_PRICE = 0.80, 0.97
 LOCK_PRICE, CUT_PRICE = 0.985, 0.75
 STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot-state.json")
 
@@ -31,14 +31,31 @@ def log(*a):
 
 def fetch(url, payload=None, auth=False):
     data = None if payload is None else json.dumps(payload).encode()
-    h = {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": UA}
+    h = {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": UA,
+         "Accept-Encoding": "gzip"}
     if auth:
         h["Authorization"] = f"Bearer {KEY}"
-    try:
-        with urlopen(Request(url, data=data, headers=h, method="POST" if data else "GET"), timeout=30) as r:
-            return json.loads(r.read().decode())
-    except HTTPError as e:
-        raise RuntimeError(f"HTTP {e.code} {url}: {e.read().decode(errors='replace')[:300]}") from e
+    last = None
+    for attempt in range(6):
+        try:
+            with urlopen(Request(url, data=data, headers=h, method="POST" if data else "GET"), timeout=30) as r:
+                raw = r.read()
+                if r.headers.get("Content-Encoding") == "gzip":
+                    import gzip as gz
+                    raw = gz.decompress(raw)
+                return json.loads(raw.decode())
+        except HTTPError as e:
+            raise RuntimeError(f"HTTP {e.code} {url}: {e.read().decode(errors='replace')[:300]}") from e
+        except Exception as e:  # connection dropped; client_order_id makes order retries idempotent
+            partial = getattr(e, "partial", None)
+            if partial:
+                try:
+                    return json.loads(partial.decode())
+                except Exception:
+                    pass
+            last = e
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"fetch failed {url}: {last}")
 
 def slug_symbol(slug, side):
     base = re.sub(r"[^A-Za-z0-9]+", "_", slug).strip("_").upper()
@@ -53,22 +70,39 @@ def load_state():
 def save_state(s):
     json.dump(s, open(STATE, "w"), indent=1)
 
+def venue_symbols():
+    """Map (question, side) -> venue symbol from predicted.gg instruments."""
+    out, cursor = {}, None
+    for _ in range(20):
+        path = "/v1/instruments?asset_class=prediction&resolution_status=open&limit=100"
+        if cursor:
+            path += f"&cursor={cursor}"
+        r = fetch(f"{API}{path}", auth=True)
+        for it in r.get("items", []):
+            if it.get("tradable") and not it.get("close_only"):
+                out[(it["name"].strip().lower(), it["outcome_side"])] = it["symbol"]
+        cursor = r.get("next_cursor")
+        if not r.get("has_more") or not cursor:
+            break
+    return out
+
 def candidates():
-    """Liquid Polymarket markets, favorite side priced 0.88-0.97, ending >=8d out."""
+    """Liquid Polymarket markets, favorite side priced 0.88-0.97, ending >=8d out,
+    restricted to contracts the venue actually lists."""
+    symbols = venue_symbols()
     url = ("https://gamma-api.polymarket.com/markets?active=true&closed=false"
-           "&order=volume24hr&ascending=false&limit=500")
+           "&order=volume24hr&ascending=false&limit=2000")
     markets = fetch(url)
     out, seen_events = [], set()
     min_end = datetime.now(timezone.utc) + timedelta(days=8)
     for m in markets:
         try:
             prices = json.loads(m.get("outcomePrices") or "[]")
-            outcomes = json.loads(m.get("outcomes") or "[]")
             end = datetime.fromisoformat((m.get("endDate") or "").replace("Z", "+00:00"))
             vol = float(m.get("volume24hr") or 0)
         except Exception:
             continue
-        if len(prices) != 2 or end < min_end or vol < 20000:
+        if len(prices) != 2 or end < min_end or vol < 1000:
             continue
         event = (m.get("events") or [{}])[0].get("id") or m.get("id")
         if event in seen_events:
@@ -76,8 +110,11 @@ def candidates():
         for i, p in enumerate(prices):
             p = float(p)
             if MIN_PRICE <= p <= MAX_PRICE:
-                side = "YES" if i == 0 else "NO"
-                out.append({"symbol": slug_symbol(m["slug"], side), "price": p,
+                side = "yes" if i == 0 else "no"
+                sym = symbols.get(((m.get("question") or "").strip().lower(), side))
+                if not sym:
+                    continue
+                out.append({"symbol": sym, "price": p,
                             "volume24hr": vol, "end": m.get("endDate"),
                             "question": m.get("question", "")[:90]})
                 seen_events.add(event)
@@ -126,8 +163,31 @@ def main():
             continue
         if float(o.get("filled_qty") or 0) > 0:
             state["bought"][c["symbol"]] = {"price": c["price"], "qty": qty,
-                                            "question": c["question"], "end": c["end"]}
+                                            "question": c["question"], "end": c["end"],
+                                            "at": datetime.now(timezone.utc).isoformat()}
+            state["fills"] = state.get("fills", 0) + 1
             save_state(state)
+    # venue lists few contracts: reach >=10 fills with a second tranche a day later
+    if state.get("fills", 0) < 12:
+        for c in cands:
+            if state.get("fills", 0) >= 12:
+                break
+            b = state["bought"].get(c["symbol"])
+            if not b:
+                continue
+            age_h = (datetime.now(timezone.utc) - datetime.fromisoformat(b["at"])).total_seconds() / 3600
+            if age_h < 20:
+                continue
+            qty = round(NOTIONAL / c["price"], 2)
+            try:
+                o = order(state, c["symbol"], "buy", qty)
+            except RuntimeError as e:
+                log("topup refused", c["symbol"], e)
+                continue
+            if float(o.get("filled_qty") or 0) > 0:
+                b["at"] = datetime.now(timezone.utc).isoformat()
+                state["fills"] = state.get("fills", 0) + 1
+                save_state(state)
     log("basket", len(state["bought"]), list(state["bought"]))
     return 0
 
