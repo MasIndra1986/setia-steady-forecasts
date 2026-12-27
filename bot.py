@@ -20,8 +20,9 @@ KEY = os.environ["CT_API_KEY"]
 COMMIT8 = os.environ["RACE_COMMIT8"]
 assert re.fullmatch(r"[0-9a-f]{8}", COMMIT8)
 UA = "setia-steady-forecasts"
-NOTIONAL = 150.0
-MAX_CONTRACTS = 12
+NOTIONAL = 250.0  # v2: 6 tranches/contract, ~US$1,500/contract
+MAX_CONTRACTS = 9
+TRANCHES = 6
 MIN_PRICE, MAX_PRICE = 0.80, 0.97
 LOCK_PRICE, CUT_PRICE = 0.985, 0.75
 STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot-state.json")
@@ -153,11 +154,12 @@ def main():
     for c in cands:
         if len(state["bought"]) >= MAX_CONTRACTS:
             break
-        if c["symbol"] in state["bought"] or c["symbol"] in held:
+        if c["symbol"] in state["bought"] or c["symbol"] in held or c["symbol"] in state.get("attempted",{}):
             continue
         qty = round(NOTIONAL / c["price"], 2)
         try:
             o = order(state, c["symbol"], "buy", qty)
+            state.setdefault("attempted",{})[c["symbol"]]=o.get("status"); save_state(state)
         except RuntimeError as e:
             log("buy refused", c["symbol"], e)
             continue
@@ -168,15 +170,15 @@ def main():
             state["fills"] = state.get("fills", 0) + 1
             save_state(state)
     # venue lists few contracts: reach >=10 fills with a second tranche a day later
-    if state.get("fills", 0) < 12:
+    if state.get("fills", 0) < 54:
         for c in cands:
-            if state.get("fills", 0) >= 12:
+            if state.get("fills", 0) >= 54:
                 break
             b = state["bought"].get(c["symbol"])
             if not b:
                 continue
             age_h = (datetime.now(timezone.utc) - datetime.fromisoformat(b["at"])).total_seconds() / 3600
-            if age_h < 20:
+            if age_h < 0.9:
                 continue
             qty = round(NOTIONAL / c["price"], 2)
             try:
